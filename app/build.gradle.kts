@@ -15,7 +15,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.areka.joxlwq"
-    minSdk = 24
+    minSdk = 26
     targetSdk = 36
     versionCode = 1
     versionName = "1.0"
@@ -78,6 +78,10 @@ googleServices {
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
+  implementation(libs.geckoviewarm64)
+  // implementation(libs.geckoviewarm)
+  // implementation(libs.geckoviewx8664)
+  // implementation(libs.geckoviewx86)
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -128,3 +132,12 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
 }
+
+configurations.all {
+  resolutionStrategy.capabilitiesResolution.withCapability("org.mozilla.geckoview:geckoview") {
+    val target = candidates.firstOrNull { it.id.toString().contains("arm64-v8a") } ?: candidates.first()
+    select(target)
+  }
+}
+
+
