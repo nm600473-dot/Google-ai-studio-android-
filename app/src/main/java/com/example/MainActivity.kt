@@ -7,18 +7,22 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.app.ActivityCompat
 import com.example.ui.theme.MyApplicationTheme
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
@@ -29,12 +33,61 @@ import org.mozilla.geckoview.GeckoView
 class MainActivity : ComponentActivity() {
 
   companion object {
-    private const val REQUEST_CODE_PERMISSIONS = 1001
-    private const val REQUEST_CODE_FILE_PICKER = 1002
+    @Volatile
+    private var geckoRuntimeInstance: GeckoRuntime? = null
+
+    // Safe, thread-safe lazy singleton helper for GeckoRuntime to prevent memory leaks and overhead
+    fun getGeckoRuntime(context: Context): GeckoRuntime {
+      return geckoRuntimeInstance ?: synchronized(this) {
+        geckoRuntimeInstance ?: GeckoRuntime.create(context.applicationContext).also {
+          geckoRuntimeInstance = it
+        }
+      }
+    }
   }
 
   private var pendingPermissionCallback: GeckoSession.PermissionDelegate.Callback? = null
   private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
+
+  // Modern Activity Result Contract for Requesting Permissions (Google Play Policy Compliant)
+  private val permissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestMultiplePermissions()
+  ) { permissionsMap ->
+    val callback = pendingPermissionCallback ?: return@registerForActivityResult
+    pendingPermissionCallback = null
+    
+    val granted = permissionsMap.values.isNotEmpty() && permissionsMap.values.all { it }
+    if (granted) {
+      callback.grant()
+    } else {
+      callback.reject()
+    }
+  }
+
+  // Modern Activity Result Contract for File Picker (No Deprecated startActivityForResult)
+  private val filePickerLauncher = registerForActivityResult(
+    ActivityResultContracts.StartActivityForResult()
+  ) { result ->
+    val prompt = pendingFilePrompt ?: return@registerForActivityResult
+    pendingFilePrompt = null
+
+    if (result.resultCode == RESULT_OK && result.data != null) {
+      val data = result.data
+      val clipData = data?.clipData
+      val uri = data?.data
+
+      if (clipData != null) {
+        val uris = Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
+        prompt.confirm(this, uris)
+      } else if (uri != null) {
+        prompt.confirm(this, uri)
+      } else {
+        prompt.dismiss()
+      }
+    } else {
+      prompt.dismiss()
+    }
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -60,7 +113,7 @@ class MainActivity : ComponentActivity() {
     }
     pendingPermissionCallback = callback
     val permsArray = permissions.map { it }.toTypedArray()
-    ActivityCompat.requestPermissions(this, permsArray, REQUEST_CODE_PERMISSIONS)
+    permissionLauncher.launch(permsArray)
   }
 
   fun requestFilePrompt(prompt: GeckoSession.PromptDelegate.FilePrompt) {
@@ -70,50 +123,7 @@ class MainActivity : ComponentActivity() {
       addCategory(Intent.CATEGORY_OPENABLE)
       putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
     }
-    startActivityForResult(Intent.createChooser(intent, "Select File"), REQUEST_CODE_FILE_PICKER)
-  }
-
-  override fun onRequestPermissionsResult(
-    requestCode: Int,
-    permissions: Array<String>,
-    grantResults: IntArray
-  ) {
-    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-    if (requestCode == REQUEST_CODE_PERMISSIONS) {
-      val callback = pendingPermissionCallback ?: return
-      pendingPermissionCallback = null
-      
-      val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-      if (granted) {
-        callback.grant()
-      } else {
-        callback.reject()
-      }
-    }
-  }
-
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    super.onActivityResult(requestCode, resultCode, data)
-    if (requestCode == REQUEST_CODE_FILE_PICKER) {
-      val prompt = pendingFilePrompt ?: return
-      pendingFilePrompt = null
-
-      if (resultCode == RESULT_OK && data != null) {
-        val clipData = data.clipData
-        val uri = data.data
-
-        if (clipData != null) {
-          val uris = Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
-          prompt.confirm(this, uris)
-        } else if (uri != null) {
-          prompt.confirm(this, uri)
-        } else {
-          prompt.dismiss()
-        }
-      } else {
-        prompt.dismiss()
-      }
-    }
+    filePickerLauncher.launch(Intent.createChooser(intent, "Select File"))
   }
 }
 
@@ -121,11 +131,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppWebView(activity: MainActivity) {
   val context = LocalContext.current
+  var canGoBack by remember { mutableStateOf(false) }
 
-  val runtime = remember { GeckoRuntime.create(context) }
+  // Use the thread-safe application-wide GeckoRuntime singleton
+  val runtime = remember { MainActivity.getGeckoRuntime(context) }
   val session = remember {
     GeckoSession().apply {
-      // Basic runtime configurations
       settings.useTrackingProtection = true
       settings.allowJavascript = true
 
@@ -171,7 +182,22 @@ fun AppWebView(activity: MainActivity) {
           return GeckoResult()
         }
       }
+
+      // Track back/forward history dynamically to support smooth gesture/hardware back-button navigation
+      historyDelegate = object : GeckoSession.HistoryDelegate {
+        override fun onHistoryStateChange(
+          session: GeckoSession,
+          historyList: GeckoSession.HistoryDelegate.HistoryList
+        ) {
+          canGoBack = historyList.currentIndex > 0
+        }
+      }
     }
+  }
+
+  // Intercept the back press to handle web back navigation seamlessly when applicable
+  BackHandler(enabled = canGoBack) {
+    session.goBack()
   }
 
   AndroidView(
